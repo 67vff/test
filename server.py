@@ -149,8 +149,13 @@ def details_text(d):
         lines.extend(f'{names.get(k,k)}: {v}' for k,v in d.get('counts',{}).items());lines.append(f'Игроков: {d.get("players","не измерено")}')
         lines.append('Известные установщики сохранившихся блоков:');lines.extend(f'{b["name"]} — {b["blocks"]} бл.' for b in d.get('builders',[])[:30]);lines.append(f'Всего известных установщиков: {d.get("builder_count",0)}')
         if d.get('last_placement'):lines.append(f'Учтённые установки: {fmt_time(d.get("first_placement"))} — {fmt_time(d.get("last_placement"))}')
+    if d.get('prevention_rates'):
+        rate_names={'rate-piston-actions':'Поршни','rate-active-pistons':'Активные поршни','rate-redstone-updates':'Редстоун','rate-dispenser-actions':'Раздатчики','rate-hopper-transfers':'Воронки','rate-spawner-spawns':'Спавнеры'}
+        lines.append('Превентивные счётчики (за 20 тиков, включая отменённые):')
+        for k,v in d['prevention_rates'].items():
+            if isinstance(v,list) and len(v)==2:lines.append(f'{rate_names.get(k,k)}: {v[0]} / {v[1]}')
     if d.get('hard_limits'):
-        names2={'minecarts':'Вагонетки','boats':'Лодки','falling-blocks':'Падающие блоки','cobweb-falling':'В паутине','primed-tnt':'Активированный TNT','items':'Предметы','experience':'Сферы опыта','armor-stands':'Стойки','projectiles':'Снаряды','mobs':'Мобы','other-entities':'Прочие сущности','hoppers':'Воронки','total-entities':'Всего сущностей без игроков'}
+        names2={'minecarts':'Вагонетки','boats':'Лодки','falling-blocks':'Падающие блоки','cobweb-falling':'В паутине','primed-tnt':'Активированный TNT','items':'Предметы','experience':'Сферы опыта','armor-stands':'Стойки','projectiles':'Снаряды','mobs':'Мобы','other-entities':'Прочие сущности','hoppers':'Воронки','spawners':'Спавнеры','pistons':'Поршни (снимок)','total-entities':'Всего сущностей без игроков'}
         lines.append('Жёсткие лимиты: '+('включены' if d.get('hard_limits_enabled') else 'отключены'))
         for k,v in d['hard_limits'].items():
             lines.append(f'{names2.get(k,k)}: {d.get("hard_counts",{}).get(k,"?")} / {v}')
@@ -198,7 +203,7 @@ def load_text(item: Incident):
     if isinstance(mspt,(int,float)) and isinstance(tps,(int,float)):
         server_level='норма' if mspt<40 and tps>=19 else 'повышенная' if mspt<50 and tps>=18 else 'перегрузка' if mspt<100 and tps>=10 else 'сильная перегрузка'
         lines.append(f'Весь сервер: {server_level}; TPS {tps:.2f}/20; MSPT {mspt:.2f}/50 мс.')
-    names={'minecarts':'Вагонетки','boats':'Лодки','falling-blocks':'Падающие блоки','cobweb-falling':'В паутине','primed-tnt':'TNT','items':'Предметы','experience':'Опыт','armor-stands':'Стойки','projectiles':'Снаряды','mobs':'Мобы','other-entities':'Прочие сущности','total-entities':'Всего сущностей','hoppers':'Воронки','event-REDSTONE':'Редстоун','event-PISTONS':'Поршни','event-DISPENSERS':'Раздатчики','event-PHYSICS':'Физика','event-FLUIDS':'Жидкости','event-HOPPERS':'Воронки (события)'}
+    names={'minecarts':'Вагонетки','boats':'Лодки','falling-blocks':'Падающие блоки','cobweb-falling':'В паутине','primed-tnt':'TNT','items':'Предметы','experience':'Опыт','armor-stands':'Стойки','projectiles':'Снаряды','mobs':'Мобы','other-entities':'Прочие сущности','total-entities':'Всего сущностей','hoppers':'Воронки','event-REDSTONE':'Редстоун','event-PISTONS':'Поршни','event-DISPENSERS':'Раздатчики','event-PHYSICS':'Физика','event-FLUIDS':'Жидкости','event-HOPPERS':'Воронки (события)','rate-piston-actions':'Поршни / 20 тиков','rate-active-pistons':'Активные поршни / 20 тиков','rate-redstone-updates':'Редстоун / 20 тиков','rate-dispenser-actions':'Раздатчики / 20 тиков','rate-hopper-transfers':'Воронки / 20 тиков','rate-spawner-spawns':'Спавнеры / 20 тиков','spawners':'Спавнеры','pistons':'Поршни (снимок)'}
     for row in d.get('chunks',[])[:8]:
         measurements=row.get('measurements',{}); ranked=sorted(measurements.items(),key=lambda kv:kv[1].get('count',0)/max(1,kv[1].get('limit',1)),reverse=True)
         top=[f'{names.get(k,k)}: {v["count"]}/{v["limit"]}' for k,v in ranked if v.get('count',0)>0][:5]
