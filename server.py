@@ -52,6 +52,7 @@ def init_db():
         CREATE TABLE IF NOT EXISTS released_chunks(incident TEXT NOT NULL, idx INTEGER NOT NULL, PRIMARY KEY(incident,idx));
         CREATE TABLE IF NOT EXISTS cleanup_log(id TEXT PRIMARY KEY, payload TEXT NOT NULL, created INTEGER NOT NULL);
         CREATE INDEX IF NOT EXISTS cleanup_created ON cleanup_log(created);
+        CREATE TABLE IF NOT EXISTS archived_incidents(incident TEXT PRIMARY KEY);
         ''')
         for row in c.execute('SELECT id,payload FROM incidents WHERE id NOT IN (SELECT incident FROM incident_chunks)').fetchall():
             item=Incident.model_validate_json(row['payload'])
@@ -73,11 +74,11 @@ def fmt_time(value):
     return datetime.fromtimestamp(value,timezone.utc).strftime('%d.%m.%Y %H:%M UTC') if value else 'не записано'
 
 def admin_menu(c):
-    counts=dict(c.execute('SELECT status,COUNT(*) FROM incidents GROUP BY status').fetchall())
-    notify(c,ADMIN_ID,f'⚙ Админ-меню AntiLagMachine\nАктивные: {counts.get("locked",0)}\nОжидают Minecraft: {counts.get("unlock_pending",0)}\nРанее разблокированные: {counts.get("unlocked",0)}',kb([('🚨 Активные','hist:a:0')],[('🗂 Ранее разблокированные','hist:u:0')],[('📋 Все блокировки','hist:t:0')],[('🧹 Самоочистка без блокировки','clean:0')]))
+    counts=dict(c.execute('SELECT status,COUNT(*) FROM incidents WHERE id NOT IN (SELECT incident FROM archived_incidents) GROUP BY status').fetchall())
+    notify(c,ADMIN_ID,f'⚙ Админ-меню AntiLagMachine\nАктивные: {counts.get("locked",0)}\nОжидают Minecraft: {counts.get("unlock_pending",0)}\nРанее разблокированные: {counts.get("unlocked",0)}',kb([('🚨 Активные','hist:a:0')],[('🗂 Ранее разблокированные','hist:u:0')],[('📋 Все блокировки','hist:t:0')],[('🧹 Самоочистка без блокировки','clean:0')],[('🗑 Очистить историю','clearhistory')]))
 
 def history(c,kind,page):
-    page=max(0,min(page,100000)); filt={'a':"WHERE status IN ('locked','unlock_pending')",'u':"WHERE status='unlocked'",'t':''}[kind]
+    page=max(0,min(page,100000)); filt={'a':"WHERE status IN ('locked','unlock_pending')",'u':"WHERE status='unlocked' AND id NOT IN (SELECT incident FROM archived_incidents)",'t':"WHERE id NOT IN (SELECT incident FROM archived_incidents)"}[kind]
     rows=c.execute(f'SELECT id,payload,status FROM incidents {filt} ORDER BY rowid DESC LIMIT 9 OFFSET ?',(page*8,)).fetchall()
     title={'a':'Активные блокировки','u':'Ранее разблокированные','t':'Все блокировки'}[kind]
     buttons=[]
@@ -88,6 +89,17 @@ def history(c,kind,page):
     if len(rows)>8:nav.append(('▶',f'hist:{kind}:{page+1}'))
     if nav:buttons.append(nav)
     buttons.append([('⚙ Меню','admin')]);notify(c,ADMIN_ID,f'{title} — стр. {page+1}'+('\nНет записей.' if not rows else ''),kb(*buttons))
+
+def clear_history(c):
+    # Keep incident IDs and pending operations for deduplication and future review.
+    c.execute("INSERT OR IGNORE INTO archived_incidents SELECT id FROM incidents WHERE status='unlocked' AND NOT EXISTS (SELECT 1 FROM management WHERE management.incident=incidents.id AND management.status='pending')")
+    c.execute('DELETE FROM cleanup_log')
+
+def coords(item,chunk):
+    for r in (item.load or {}).get('chunks',[]):
+        if r.get('x')==chunk.x and r.get('z')==chunk.z:
+            return f'X={r.get("block_x",chunk.x*16+8)}, Y={r.get("block_y","не записано")}, Z={r.get("block_z",chunk.z*16+8)}'
+    return f'X={chunk.x*16+8}, Y=не записано, Z={chunk.z*16+8}'
 
 def get_incident(c,id):
     if not ID_RE.fullmatch(id):return None,None
@@ -122,7 +134,7 @@ def chunk_menu(c,id,idx):
     row,item=get_incident(c,id)
     if not row or not 0<=idx<len(item.chunks):return
     k=item.chunks[idx];tag=f'{id}:{idx}';history_count=c.execute('SELECT COUNT(*) FROM incident_chunks WHERE world=? AND x=? AND z=?',(item.world,k.x,k.z)).fetchone()[0]
-    notify(c,ADMIN_ID,f'{id} • чанк №{idx+1}\nМир: {item.world}\nX={k.x}, Z={k.z}\nЦентр блока: X={k.x*16+8}, Z={k.z*16+8}\nБлокировок в истории: {history_count}\nПричина выбранной блокировки: {item.reason}\n\nПорог — множитель лимитов событий и сущностей, а не гарантированный MSPT. Исключение отключает автоблокировку этого чанка до отмены.\nМожно разблокировать только выбранный чанк. Демонтированные механизмы остаются в резервной копии.',kb([('📊 Текущие данные',f'ins:{tag}')],[('🔍 Проверить',f'rv:{tag}'),('🔒 Завершить проверку',f're:{tag}')],[('Обычный 100%',f'p1:{tag}'),('150%',f'p2:{tag}')],[('200%',f'p3:{tag}'),('300%',f'p4:{tag}')],[('✏ Свой порог',f'custom:{tag}')],[('♾ Исключение навсегда',f'cf:{tag}')],[('🔓 Разблокировать чанк',f'uc:{tag}')],[('🔒 Заблокировать чанк',f'rl:{tag}')],[('🗂 История чанка',f'past:{tag}')],[('◀ К блокировке',f'open:{id}')]))
+    notify(c,ADMIN_ID,f'{id} • чанк №{idx+1}\nМир: {item.world}\nX={k.x}, Z={k.z}\nТочка на поверхности при блокировке: {coords(item,k)}\nБлокировок в истории: {history_count}\nПричина выбранной блокировки: {item.reason}\n\nПорог — множитель лимитов событий и сущностей, а не гарантированный MSPT. Исключение отключает автоблокировку этого чанка до отмены.\nМожно разблокировать только выбранный чанк. Демонтированные механизмы остаются в резервной копии.',kb([('📊 Текущие данные',f'ins:{tag}')],[('🔍 Проверить',f'rv:{tag}'),('🔒 Завершить проверку',f're:{tag}')],[('Обычный 100%',f'p1:{tag}'),('150%',f'p2:{tag}')],[('200%',f'p3:{tag}'),('300%',f'p4:{tag}')],[('✏ Свой порог',f'custom:{tag}')],[('♾ Исключение навсегда',f'cf:{tag}')],[('🔓 Разблокировать чанк',f'uc:{tag}')],[('🔒 Заблокировать чанк',f'rl:{tag}')],[('🗂 История чанка',f'past:{tag}')],[('◀ К блокировке',f'open:{id}')]))
 
 def enqueue_manage(c,id,idx,operation,percent=None):
     row,item=get_incident(c,id)
@@ -138,7 +150,7 @@ def enqueue_manage(c,id,idx,operation,percent=None):
 
 def details_text(d):
     mode='постоянное исключение' if d['percent']==0 else f'{d["percent"]}% от обычных лимитов'
-    lines=[f'Мир: {d["world"]}; чанк X={d["x"]}, Z={d["z"]}',f'Центр чанка в блоках: X={d["x"]*16+8}, Z={d["z"]*16+8}',f'Режим: {mode}',f'Блокировка: {d.get("lock_id","нет")}',f'Измерено: {fmt_time(d.get("time"))}',f'Весь сервер: TPS {d["tps"]:.2f}, MSPT {d["mspt"]:.2f}',f'Чанк: {"загружен" if d["loaded"] else "не загружен (не загружаем принудительно)"}']
+    lines=[f'Мир: {d["world"]}; чанк X={d["x"]}, Z={d["z"]}',f'Точка на поверхности: X={d["x"]*16+8}, Y={d.get("block_y","не записано")}, Z={d["z"]*16+8}',f'Режим: {mode}',f'Блокировка: {d.get("lock_id","нет")}',f'Измерено: {fmt_time(d.get("time"))}',f'Весь сервер: TPS {d["tps"]:.2f}, MSPT {d["mspt"]:.2f}',f'Чанк: {"загружен" if d["loaded"] else "не загружен (не загружаем принудительно)"}']
     names={'REDSTONE':'Редстоун','PISTONS':'Поршни','DISPENSERS':'Раздатчики','HOPPERS':'Перемещения через воронки','FLUIDS':'Жидкости','PHYSICS':'Физика','FALLING_ACTIVITY':'Падение блоков','EXPLOSIONS':'Взрывы','SPAWNS':'Появление сущностей','FALLING_BLOCKS':'Падающие блоки','COBWEB_FALLING':'Падающие блоки в паутине (часть общего числа)','ITEMS':'Предметы','EXPERIENCE':'Опыт','VEHICLES':'Транспорт','MOBS':'Мобы','ARMOR_STANDS':'Стойки','PROJECTILES':'Снаряды','PRIMED_TNT':'Активированный TNT','OTHER_ENTITIES':'Прочие сущности','HOPPER_DENSITY':'Воронки'}
     if d.get('review_active'):lines.append(f'🔍 Проверка активна; копий: {d.get("review_blocks",0)}. Редактирование: Makakawo777.')
     if d.get('event_time'):lines.append(f'События за последнее зарегистрированное окно ({d.get("window_seconds")} с): '+fmt_time(d['event_time']));lines.extend(f'{names.get(k,k)}: {v}' for k,v in d.get('events',{}).items())
@@ -207,7 +219,7 @@ def load_text(item: Incident):
     for row in d.get('chunks',[])[:8]:
         measurements=row.get('measurements',{}); ranked=sorted(measurements.items(),key=lambda kv:kv[1].get('count',0)/max(1,kv[1].get('limit',1)),reverse=True)
         top=[f'{names.get(k,k)}: {v["count"]}/{v["limit"]}' for k,v in ranked if v.get('count',0)>0][:5]
-        if top:lines.append(f'X={row["x"]}, Z={row["z"]}: '+ '; '.join(top))
+        if top:lines.append(f'X={row.get("block_x",row["x"]*16+8)}, Y={row.get("block_y","не записано")}, Z={row.get("block_z",row["z"]*16+8)}: '+ '; '.join(top))
     if d.get('manual'):lines.append('Ручная блокировка: превышение не обязательно.')
     lines.append('Проценты — отношение к порогу детектора, не доля CPU.')
     return '\n'.join(lines)[:1500]
@@ -244,12 +256,14 @@ async def callback(client, q):
         await telegram(client, 'answerCallbackQuery', {'callback_query_id':q['id'],'text':'Нет доступа','show_alert':True})
         return
     data=q.get('data',''); parts=data.split(':'); action=parts[0]
-    if action in ('admin','hist','open','cl','ch','ins','p1','p2','p3','p4','cf','yes','custom','past','rl','rlok','rv','rvok','re','uc','ucok','clean','clog'):
+    if action in ('admin','hist','open','cl','ch','ins','p1','p2','p3','p4','cf','yes','custom','past','rl','rlok','rv','rvok','re','uc','ucok','clean','clog','clearhistory','clearok'):
         reply='Готово.'
         try:
             with db() as c:
                 c.execute('BEGIN IMMEDIATE')
                 if action=='admin' and len(parts)==1:admin_menu(c)
+                elif action=='clearhistory' and len(parts)==1:notify(c,ADMIN_ID,'Очистить список завершённых блокировок и журнал самоочистки? Активные блокировки, команды, настройки и резервные копии останутся.',kb([('🗑 Подтвердить очистку','clearok')],[('Отмена','admin')]))
+                elif action=='clearok' and len(parts)==1:clear_history(c);admin_menu(c)
                 elif action=='hist' and len(parts)==3 and parts[1] in ('a','u','t'):history(c,parts[1],int(parts[2]))
                 elif action=='open' and len(parts)==2:incident_menu(c,parts[1])
                 elif action=='clean' and len(parts)==2:cleanup_history(c,int(parts[1]))
@@ -434,7 +448,8 @@ def add_incident(item: Incident):
         c.execute('INSERT INTO incidents(id,payload,status) VALUES(?,?,?)',(item.id,payload,'locked'))
         index_incident(c,item)
         c.execute('INSERT OR IGNORE INTO incident_times(incident,created) VALUES(?,?)',(item.id,int(time.time())))
-        notify(c,ADMIN_ID,'🚨 Появилась блокировка. Проверь.\nID: '+item.id,kb([('🔍 Проверить блокировку',f'open:{item.id}')]))
+        points='\n'.join(coords(item,k) for k in item.chunks[:8])
+        notify(c,ADMIN_ID,'🚨 Появилась блокировка. Проверь.\nID: '+item.id+'\nМир: '+item.world+'\n'+points,kb([('🔍 Проверить блокировку',f'open:{item.id}')]))
     return {'id':item.id,'status':'locked'}
 
 class Cleanup(BaseModel):
@@ -443,6 +458,7 @@ class Cleanup(BaseModel):
     world: str = Field(min_length=1,max_length=128)
     x: int
     z: int
+    block_y: int | None = None
     kind: str = Field(pattern=r'^(minecarts|falling-blocks|falling-spawn-prevented)$')
     removed: int = Field(ge=1,le=10000)
     time: int = Field(ge=0,le=4102444800)
@@ -472,7 +488,7 @@ def cleanup_details(c,id):
     r=c.execute('SELECT payload FROM cleanup_log WHERE id=?',(id,)).fetchone()
     if not r:notify(c,ADMIN_ID,'Запись не найдена.');return
     d=Cleanup.model_validate_json(r['payload']);pseudo=Incident(id='ALM-CLEAN',server=d.server,world=d.world,chunks=[Chunk(x=d.x,z=d.z)],load=d.load)
-    text=f'🧹 {CLEAN_NAMES[d.kind]}: {d.removed}\nМир: {d.world}\nЧанк X={d.x}, Z={d.z}\nЦентр: X={d.x*16+8}, Z={d.z*16+8}\nВремя: {fmt_time(d.time)}\nНагрузка ДО очистки:\n'+load_text(pseudo).replace('на момент блокировки','до очистки')
+    text=f'🧹 {CLEAN_NAMES[d.kind]}: {d.removed}\nМир: {d.world}\nЧанк X={d.x}, Z={d.z}\nТочка на поверхности: X={d.x*16+8}, Y={d.block_y if d.block_y is not None else "не записано"}, Z={d.z*16+8}\nВремя: {fmt_time(d.time)}\nНагрузка ДО очистки:\n'+load_text(pseudo).replace('на момент блокировки','до очистки')
     notify(c,ADMIN_ID,text[:3800],kb([('◀ Журнал','clean:0')],[('⚙ Меню','admin')]))
 
 @app.get('/api/v1/commands', dependencies=[Depends(auth)])
