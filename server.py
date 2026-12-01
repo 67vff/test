@@ -5,6 +5,8 @@ import logging
 import os
 import re
 import sqlite3
+import time
+from datetime import datetime, timezone
 from contextlib import asynccontextmanager, contextmanager
 from pathlib import Path
 
@@ -43,13 +45,103 @@ def init_db():
         CREATE TABLE IF NOT EXISTS requests(id INTEGER PRIMARY KEY, incident TEXT NOT NULL, chat INTEGER NOT NULL, status TEXT NOT NULL, UNIQUE(incident,chat));
         CREATE TABLE IF NOT EXISTS outbox(id INTEGER PRIMARY KEY, chat INTEGER NOT NULL, text TEXT NOT NULL, keyboard TEXT);
         CREATE TABLE IF NOT EXISTS state(key TEXT PRIMARY KEY, value TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS management(id INTEGER PRIMARY KEY AUTOINCREMENT, incident TEXT NOT NULL, idx INTEGER NOT NULL, operation TEXT NOT NULL, percent INTEGER, status TEXT NOT NULL DEFAULT 'pending', result TEXT, created INTEGER NOT NULL, finished INTEGER);
+        CREATE TABLE IF NOT EXISTS incident_chunks(incident TEXT NOT NULL, world TEXT NOT NULL, x INTEGER NOT NULL, z INTEGER NOT NULL, PRIMARY KEY(incident,x,z));
+        CREATE INDEX IF NOT EXISTS incident_chunk_lookup ON incident_chunks(world,x,z);
+        CREATE TABLE IF NOT EXISTS incident_times(incident TEXT PRIMARY KEY, created INTEGER, unlocked INTEGER);
         ''')
+        for row in c.execute('SELECT id,payload FROM incidents WHERE id NOT IN (SELECT incident FROM incident_chunks)').fetchall():
+            item=Incident.model_validate_json(row['payload'])
+            index_incident(c,item)
+
+def index_incident(c,item):
+    c.executemany('INSERT OR IGNORE INTO incident_chunks VALUES(?,?,?,?)',[(item.id,item.world,k.x,k.z) for k in item.chunks])
 
 def notify(c, chat, text, keyboard=None):
     c.execute('INSERT INTO outbox(chat,text,keyboard) VALUES(?,?,?)', (chat,text,json.dumps(keyboard) if keyboard else None))
 
 def keys(incident):
-    return {'inline_keyboard': [[{'text':'🔓 Разблокировать','callback_data':f'approve:{incident}'}, {'text':'❌ Отказать','callback_data':f'deny:{incident}'}]]}
+    return kb([('🔓 Разблокировать',f'approve:{incident}'),('❌ Отказать',f'deny:{incident}')],[('📋 Управление чанками',f'open:{incident}')],[('🗂 Админ-меню','admin')])
+
+def kb(*rows):
+    return {'inline_keyboard':[[{'text':text,'callback_data':data} for text,data in row] for row in rows]}
+
+def fmt_time(value):
+    return datetime.fromtimestamp(value,timezone.utc).strftime('%d.%m.%Y %H:%M UTC') if value else 'не записано'
+
+def admin_menu(c):
+    counts=dict(c.execute('SELECT status,COUNT(*) FROM incidents GROUP BY status').fetchall())
+    notify(c,ADMIN_ID,f'⚙ Админ-меню AntiLagMachine\nАктивные: {counts.get("locked",0)}\nОжидают Minecraft: {counts.get("unlock_pending",0)}\nРанее разблокированные: {counts.get("unlocked",0)}',kb([('🚨 Активные','hist:a:0')],[('🗂 Ранее разблокированные','hist:u:0')],[('📋 Все блокировки','hist:t:0')]))
+
+def history(c,kind,page):
+    page=max(0,min(page,100000)); filt={'a':"WHERE status IN ('locked','unlock_pending')",'u':"WHERE status='unlocked'",'t':''}[kind]
+    rows=c.execute(f'SELECT id,payload,status FROM incidents {filt} ORDER BY rowid DESC LIMIT 9 OFFSET ?',(page*8,)).fetchall()
+    title={'a':'Активные блокировки','u':'Ранее разблокированные','t':'Все блокировки'}[kind]
+    buttons=[]
+    for r in rows[:8]:
+        item=Incident.model_validate_json(r['payload']);buttons.append([(f'{item.id} | {item.world[:18]} | {len(item.chunks)} ч.',f'open:{item.id}')])
+    nav=[]
+    if page:nav.append(('◀',f'hist:{kind}:{page-1}'))
+    if len(rows)>8:nav.append(('▶',f'hist:{kind}:{page+1}'))
+    if nav:buttons.append(nav)
+    buttons.append([('⚙ Меню','admin')]);notify(c,ADMIN_ID,f'{title} — стр. {page+1}'+('\nНет записей.' if not rows else ''),kb(*buttons))
+
+def get_incident(c,id):
+    if not ID_RE.fullmatch(id):return None,None
+    row=c.execute('SELECT * FROM incidents WHERE id=?',(id,)).fetchone()
+    return (row,Incident.model_validate_json(row['payload'])) if row else (None,None)
+
+def incident_menu(c,id):
+    row,item=get_incident(c,id)
+    if not row:notify(c,ADMIN_ID,'Блокировка не найдена.');return
+    times=c.execute('SELECT * FROM incident_times WHERE incident=?',(id,)).fetchone()
+    text=f'{id}\nМир: {item.world}\nСтатус: {row["status"]}\nПричина: {item.reason}\nСоздана: {fmt_time(times["created"] if times else None)}\nРазблокирована: {fmt_time(times["unlocked"] if times else None)}\n\n{builder_lines(item,10)}'
+    # Old incidents can have many chunks: paginate chunk selection separately.
+    buttons=[[('📍 Выбрать чанк','cl:'+id+':0')]]
+    if row['status']=='locked':buttons.append([('🔓 Разблокировать все чанки',f'approve:{id}')])
+    buttons.append([('⚙ Меню','admin')]);notify(c,ADMIN_ID,text[:3800],kb(*buttons))
+
+def chunk_list(c,id,page):
+    row,item=get_incident(c,id)
+    if not row:return
+    page=max(0,min(page,31));buttons=[]
+    for idx in range(page*8,min(len(item.chunks),(page+1)*8)):
+        k=item.chunks[idx];buttons.append([(f'Чанк {idx+1}: X {k.x}, Z {k.z}',f'ch:{id}:{idx}')])
+    nav=[]
+    if page:nav.append(('◀',f'cl:{id}:{page-1}'))
+    if (page+1)*8<len(item.chunks):nav.append(('▶',f'cl:{id}:{page+1}'))
+    if nav:buttons.append(nav)
+    buttons.append([('◀ К блокировке',f'open:{id}')]);notify(c,ADMIN_ID,f'{id}: выбери чанк.',kb(*buttons))
+
+def chunk_menu(c,id,idx):
+    row,item=get_incident(c,id)
+    if not row or not 0<=idx<len(item.chunks):return
+    k=item.chunks[idx];tag=f'{id}:{idx}';history_count=c.execute('SELECT COUNT(*) FROM incident_chunks WHERE world=? AND x=? AND z=?',(item.world,k.x,k.z)).fetchone()[0]
+    notify(c,ADMIN_ID,f'{id} • чанк №{idx+1}\nМир: {item.world}\nX={k.x}, Z={k.z}\nБлокировок в истории: {history_count}\nПричина выбранной блокировки: {item.reason}\n\nПорог — множитель лимитов событий и сущностей, а не гарантированный MSPT. Исключение отключает автоблокировку этого чанка до отмены.\nДля группы из нескольких чанков текущая блокировка снимается отдельно всей группой.',kb([('📊 Текущие данные',f'ins:{tag}')],[('Обычный 100%',f'p1:{tag}'),('150%',f'p2:{tag}')],[('200%',f'p3:{tag}'),('300%',f'p4:{tag}')],[('✏ Свой порог',f'custom:{tag}')],[('♾ Исключение навсегда',f'cf:{tag}')],[('🗂 История чанка',f'past:{tag}')],[('◀ К блокировке',f'open:{id}')]))
+
+def enqueue_manage(c,id,idx,operation,percent=None):
+    row,item=get_incident(c,id)
+    if not row or not 0<=idx<len(item.chunks):return 'Чанк не найден.'
+    if operation=='policy' and (percent is None or (percent!=0 and not 100<=percent<=300)):return 'Допустимо 100–300% или исключение через кнопку.'
+    pending=c.execute("SELECT 1 FROM management WHERE status='pending' LIMIT 1").fetchone()
+    if pending:return 'Есть команда в ожидании Minecraft. Повтори после подтверждения.'
+    c.execute('INSERT INTO management(incident,idx,operation,percent,created) VALUES(?,?,?,?,?)',(id,idx,operation,percent,int(time.time())))
+    return 'Команда отправлена в очередь. Ожидаем подтверждения Minecraft.'
+
+def details_text(d):
+    mode='постоянное исключение' if d['percent']==0 else f'{d["percent"]}% от обычных лимитов'
+    lines=[f'Мир: {d["world"]}; чанк X={d["x"]}, Z={d["z"]}',f'Режим: {mode}',f'Блокировка: {d.get("lock_id","нет")}',f'Измерено: {fmt_time(d.get("time"))}',f'Весь сервер: TPS {d["tps"]:.2f}, MSPT {d["mspt"]:.2f}',f'Чанк: {"загружен" if d["loaded"] else "не загружен (не загружаем принудительно)"}']
+    names={'REDSTONE':'Редстоун','PISTONS':'Поршни','DISPENSERS':'Раздатчики','HOPPERS':'Перемещения через воронки','FLUIDS':'Жидкости','PHYSICS':'Физика','FALLING_ACTIVITY':'Падение блоков','EXPLOSIONS':'Взрывы','SPAWNS':'Появление сущностей','FALLING_BLOCKS':'Падающие блоки','COBWEB_FALLING':'Падающие блоки в паутине (часть общего числа)','ITEMS':'Предметы','EXPERIENCE':'Опыт','VEHICLES':'Транспорт','MOBS':'Мобы','ARMOR_STANDS':'Стойки','PROJECTILES':'Снаряды','PRIMED_TNT':'Активированный TNT','OTHER_ENTITIES':'Прочие сущности','HOPPER_DENSITY':'Воронки'}
+    if d.get('event_time'):lines.append(f'События за последнее зарегистрированное окно ({d.get("window_seconds")} с): '+fmt_time(d['event_time']));lines.extend(f'{names.get(k,k)}: {v}' for k,v in d.get('events',{}).items())
+    else:lines.append('Нет свежего окна событий (при блокировке события не учитываются).')
+    if d['loaded']:
+        lines.append('Сущности и воронки сейчас:')
+        if not d.get('entities_loaded'):lines.append('Сущности не загружены.')
+        lines.extend(f'{names.get(k,k)}: {v}' for k,v in d.get('counts',{}).items());lines.append(f'Игроков: {d.get("players","не измерено")}')
+        lines.append('Известные установщики сохранившихся блоков:');lines.extend(f'{b["name"]} — {b["blocks"]} бл.' for b in d.get('builders',[])[:30]);lines.append(f'Всего известных установщиков: {d.get("builder_count",0)}')
+        if d.get('last_placement'):lines.append(f'Учтённые установки: {fmt_time(d.get("first_placement"))} — {fmt_time(d.get("last_placement"))}')
+    lines.append('MSPT/TPS относятся ко всему серверу; это не измерение времени тика отдельного чанка.')
+    return '\n'.join(lines)[:3800]
 
 def auth(authorization: str = Header(default='')):
     if not SECRET or not hmac.compare_digest(authorization.encode(), ('Bearer '+SECRET).encode()):
@@ -59,6 +151,11 @@ class Chunk(BaseModel):
     x: int
     z: int
 
+class Builder(BaseModel):
+    uuid: str = Field(pattern=r'^[0-9a-fA-F-]{36}$')
+    name: str = Field(min_length=1, max_length=32)
+    blocks: int = Field(ge=1, le=1000000)
+
 class Incident(BaseModel):
     id: str = Field(pattern=r'^ALM-[A-Z0-9-]{1,48}$')
     server: str
@@ -66,10 +163,29 @@ class Incident(BaseModel):
     chunks: list[Chunk] = Field(min_length=1, max_length=256)
     reason: str = Field(default='Lag machine', max_length=300)
     status: str = 'locked'
+    builders: list[Builder] = Field(default_factory=list, max_length=16384)
+    unknown_blocks: int = Field(default=0, ge=0, le=1000000)
+    report_scope: str = Field(default="observed", pattern=r"^(observed|chunk)$")
+    mechanism_builders: list[Builder] = Field(default_factory=list, max_length=16384)
 
 class Ack(BaseModel):
     id: str
     status: str
+
+def builder_lines(item: Incident, limit=20):
+    ordered=sorted(item.builders,key=lambda b:(-b.blocks,b.name.casefold()))
+    lines=[f'{b.name} — {b.blocks} бл.' for b in ordered[:limit]]
+    if len(ordered)>limit: lines.append(f'Ещё участников: {len(ordered)-limit}. Полный список: /report {item.id}')
+    if not ordered: lines.append('Нет подтверждённых записей.')
+    if item.report_scope == 'chunk':
+        lines.append('Подсчёт: известные сохранившиеся блоки во всех заблокированных чанках.')
+        if item.mechanism_builders:
+            lines.append('Компоненты механизмов (включены в общий итог):')
+            lines.extend(f'{b.name} — {b.blocks} бл.' for b in sorted(item.mechanism_builders,key=lambda b:-b.blocks)[:10])
+        lines.append('Автор всех старых/неучтённых блоков неизвестен.')
+    lines.append(f'Наблюдаемые компоненты без известного автора: {item.unknown_blocks} бл.')
+    lines.append('Установка блока не доказывает умышленного нарушения.')
+    return '\n'.join(lines)
 
 async def telegram(client, method, data):
     response = await client.post(f'https://api.telegram.org/bot{BOT_TOKEN}/{method}', json=data)
@@ -87,7 +203,33 @@ async def callback(client, q):
     if user.get('id') != ADMIN_ID or q.get('message', {}).get('chat', {}).get('id') != ADMIN_ID:
         await telegram(client, 'answerCallbackQuery', {'callback_query_id':q['id'],'text':'Нет доступа','show_alert':True})
         return
-    action, _, incident = q.get('data', '').partition(':')
+    data=q.get('data',''); parts=data.split(':'); action=parts[0]
+    if action in ('admin','hist','open','cl','ch','ins','p1','p2','p3','p4','cf','yes','custom','past'):
+        reply='Готово.'
+        try:
+            with db() as c:
+                c.execute('BEGIN IMMEDIATE')
+                if action=='admin' and len(parts)==1:admin_menu(c)
+                elif action=='hist' and len(parts)==3 and parts[1] in ('a','u','t'):history(c,parts[1],int(parts[2]))
+                elif action=='open' and len(parts)==2:incident_menu(c,parts[1])
+                elif action=='cl' and len(parts)==3:chunk_list(c,parts[1],int(parts[2]))
+                elif len(parts)==3:
+                    id,idx=parts[1],int(parts[2]);row,item=get_incident(c,id)
+                    if not row or not 0<=idx<len(item.chunks):reply='Чанк не найден.'
+                    elif action=='ch':chunk_menu(c,id,idx)
+                    elif action=='custom':notify(c,ADMIN_ID,f'Отправь команду /limit {id} {idx+1} 175, заменив 175 своим процентом от 100 до 300. Это повысит пороги детекторов, не производительность сервера.',kb([('◀ Назад',f'ch:{id}:{idx}')]))
+                    elif action=='past':
+                        k=item.chunks[idx];past=c.execute('SELECT i.id,i.status FROM incident_chunks ch JOIN incidents i ON i.id=ch.incident WHERE ch.world=? AND ch.x=? AND ch.z=? ORDER BY i.rowid DESC LIMIT 20',(item.world,k.x,k.z)).fetchall()
+                        buttons=[[(f'{r["id"]}: {r["status"]}',f'open:{r["id"]}')] for r in past];buttons.append([('◀ Назад',f'ch:{id}:{idx}')]);notify(c,ADMIN_ID,'История этого чанка (последние 20 блокировок):',kb(*buttons))
+                    elif action=='cf':notify(c,ADMIN_ID,'Подтверди: автоблокировка этого чанка будет отключена до ручной отмены. Это может позволить повторную перегрузку сервера.',kb([('Подтвердить исключение',f'yes:{id}:{idx}')],[('Отмена',f'ch:{id}:{idx}')]))
+                    elif action=='ins':reply=enqueue_manage(c,id,idx,'inspect')
+                    elif action in ('p1','p2','p3','p4','yes'):reply=enqueue_manage(c,id,idx,'policy',{'p1':100,'p2':150,'p3':200,'p4':300,'yes':0}[action])
+                else:reply='Неизвестная команда.'
+        except (ValueError,TypeError):reply='Некорректная команда.'
+        try:await telegram(client,'answerCallbackQuery',{'callback_query_id':q['id'],'text':reply})
+        except TelegramError:pass
+        return
+    action, _, incident = data.partition(':')
     reply = 'Блокировка не найдена или уже обработана.'
     if ID_RE.fullmatch(incident) and action in ('approve','deny'):
         with db() as c:
@@ -115,9 +257,44 @@ def message(m):
     uid=chat['id']
     text=m['text'].strip()
     if text.split(maxsplit=1)[0:1] in (['/start'],['/help']):
-        with db() as c: notify(c,uid,'Отправь ID с таблички, например ALM-0001. Администратор рассмотрит заявку.')
+        with db() as c:
+            if uid==ADMIN_ID:admin_menu(c)
+            else:notify(c,uid,'Отправь ID с таблички, например ALM-0001. Администратор рассмотрит заявку.')
+        return
+    if text=='/admin' and uid==ADMIN_ID:
+        with db() as c:admin_menu(c)
+        return
+    if text.startswith('/limit ') and uid==ADMIN_ID:
+        with db() as c:
+            c.execute('BEGIN IMMEDIATE')
+            try:
+                _,id,num,percent=text.split();percent=int(percent)
+                reply=enqueue_manage(c,id.upper(),int(num)-1,'policy',percent) if 100<=percent<=300 else 'Порог от 100 до 300%.'
+            except ValueError:reply='Формат: /limit ALM-ID номер_чанка процент (100–300).'
+            notify(c,uid,reply)
         return
     if text.startswith('/request '): text=text.split(maxsplit=1)[1]
+    if text.startswith('/report ') and uid==ADMIN_ID:
+        incident=text.split(maxsplit=1)[1].upper()
+        with db() as c:
+            row=c.execute('SELECT payload FROM incidents WHERE id=?',(incident,)).fetchone()
+            if not row: notify(c,uid,'Блокировка не найдена.'); return
+            item=Incident.model_validate_json(row['payload'])
+            lines=[f'{item.id} — известные установщики', f'Мир: {item.world}', 'Чанки X,Z: ' + '; '.join(f'{c.x},{c.z}' for c in item.chunks), 'Область: все заблокированные чанки' if item.report_scope=='chunk' else 'Область: наблюдаемые компоненты (старый отчёт)']
+            lines.extend(f'{b.name} | {b.uuid} | {b.blocks} бл.' for b in sorted(item.builders,key=lambda b:-b.blocks))
+            if item.report_scope=='chunk':
+                lines.append('Компоненты механизмов (часть общего итога):')
+                lines.extend(f'{b.name} | {b.uuid} | {b.blocks} бл.' for b in sorted(item.mechanism_builders,key=lambda b:-b.blocks))
+            lines.append(f'Наблюдаемых компонентов без автора: {item.unknown_blocks}.')
+            lines.append('Установка блока не доказывает умышленного нарушения.')
+            # Keep each Telegram message comfortably below the API limit.
+            page=''
+            for line in lines:
+                if len(page)+len(line)+1>3200:
+                    notify(c,uid,page);page=''
+                page+=line+'\n'
+            if page: notify(c,uid,page)
+        return
     if text.startswith('/status ') and uid==ADMIN_ID:
         incident=text.split(maxsplit=1)[1].upper()
         with db() as c:
@@ -201,17 +378,27 @@ def add_incident(item: Incident):
         c.execute('BEGIN IMMEDIATE')
         old=c.execute('SELECT * FROM incidents WHERE id=?',(item.id,)).fetchone()
         if old:
-            if json.loads(old['payload'])!=json.loads(payload): raise HTTPException(409,'ID already used')
+            if Incident.model_validate_json(old['payload']).model_dump()!=item.model_dump(): raise HTTPException(409,'ID already used')
             return {'id':item.id,'status':old['status']}
-        c.execute('INSERT INTO incidents VALUES(?,?,?)',(item.id,payload,'locked'))
-        notify(c,ADMIN_ID,f'🚨 Лаг-машина\nID: {item.id}\nМир: {item.world}\nЧанков: {len(item.chunks)}\nПричина: {item.reason}',keys(item.id))
+        c.execute('INSERT INTO incidents(id,payload,status) VALUES(?,?,?)',(item.id,payload,'locked'))
+        index_incident(c,item)
+        c.execute('INSERT OR IGNORE INTO incident_times(incident,created) VALUES(?,?)',(item.id,int(time.time())))
+        earlier=c.execute("SELECT DISTINCT prev.incident FROM incident_chunks cur JOIN incident_chunks prev ON cur.world=prev.world AND cur.x=prev.x AND cur.z=prev.z JOIN incidents i ON i.id=prev.incident WHERE cur.incident=? AND prev.incident<>cur.incident AND i.status='unlocked' LIMIT 10",(item.id,)).fetchall()
+        repeat='\n⚠ Ранее разблокированные пересекающиеся чанки: '+', '.join(r[0] for r in earlier) if earlier else '' 
+        heading = 'Установщики блоков в чанках' if item.report_scope=='chunk' else 'Установщики наблюдаемых блоков'
+        title = '🧪 Тестовая блокировка' if item.reason == 'Manual test' else '🚨 Подозрительная нагрузка'
+        notify(c,ADMIN_ID,f'{title}\nID: {item.id}\nМир: {item.world}\nЧанков: {len(item.chunks)}\nПричина: {item.reason}{repeat}\n\n{heading}:\n{builder_lines(item)}',keys(item.id))
     return {'id':item.id,'status':'locked'}
 
 @app.get('/api/v1/commands', dependencies=[Depends(auth)])
 def commands(server: str):
     if server!=SERVER: raise HTTPException(403,'Unknown server')
-    with db() as c: rows=c.execute("SELECT id FROM incidents WHERE status='unlock_pending'").fetchall()
-    return {'commands':[{'action':'unlock','id':r['id']} for r in rows]}
+    with db() as c:
+        rows=c.execute("SELECT id FROM incidents WHERE status='unlock_pending'").fetchall()
+        pending=c.execute("SELECT * FROM management WHERE status='pending' ORDER BY id LIMIT 1").fetchone()
+    result=[{'action':'unlock','id':r['id']} for r in rows]
+    if pending:result.append({'action':'manage','command_id':pending['id'],'id':pending['incident'],'index':pending['idx'],'operation':pending['operation'],'percent':pending['percent']})
+    return {'commands':result}
 
 @app.post('/api/v1/ack', dependencies=[Depends(auth)])
 def ack(item: Ack):
@@ -223,10 +410,42 @@ def ack(item: Ack):
         if row['status']=='unlocked': return {'status':'unlocked'}
         if row['status']!='unlock_pending': raise HTTPException(409,'Not approved')
         c.execute("UPDATE incidents SET status='unlocked' WHERE id=?",(item.id,))
+        c.execute('INSERT INTO incident_times(incident,unlocked) VALUES(?,?) ON CONFLICT(incident) DO UPDATE SET unlocked=excluded.unlocked',(item.id,int(time.time())))
         users=c.execute('SELECT chat FROM requests WHERE incident=?',(item.id,)).fetchall()
         for u in users: notify(c,u['chat'],f'✅ {item.id}: территория разблокирована.')
         notify(c,ADMIN_ID,f'✅ {item.id}: Minecraft подтвердил разблокировку.')
     return {'status':'unlocked'}
+
+class ManagementAck(BaseModel):
+    command_id:int=Field(gt=0)
+    status:str=Field(pattern=r'^(ok|error)$')
+    details:dict|None=None
+    error:str|None=None
+
+@app.post('/api/v1/management/ack',dependencies=[Depends(auth)])
+def management_ack(item:ManagementAck):
+    with db() as c:
+        c.execute('BEGIN IMMEDIATE')
+        command=c.execute('SELECT * FROM management WHERE id=?',(item.command_id,)).fetchone()
+        if not command:raise HTTPException(404,'Unknown command')
+        if command['status']!='pending':return {'status':'ok'}
+        row,inc=get_incident(c,command['incident']);idx=command['idx'];id=command['incident']
+        if item.status=='ok':
+            d=item.details or {};k=inc.chunks[idx]
+            if d.get('world')!=inc.world or d.get('x')!=k.x or d.get('z')!=k.z or (command['operation']=='policy' and d.get('percent')!=command['percent']):raise HTTPException(400,'Wrong chunk or policy')
+            try:text=details_text(d)
+            except (KeyError,ValueError,TypeError,OverflowError):raise HTTPException(400,'Invalid details')
+            result='✅ Minecraft подтвердил.\n'+text
+            if command['operation']=='policy' and row['status']=='locked':
+                if len(inc.chunks)==1 and command['percent']!=100:
+                    c.execute("UPDATE incidents SET status='unlock_pending' WHERE id=? AND status='locked'",(id,))
+                    c.execute("UPDATE requests SET status='approved' WHERE incident=? AND status='pending'",(id,))
+                    result+='\nТекущая блокировка поставлена в очередь на снятие; ждём отдельного подтверждения.'
+                else:result+='\nТекущая блокировка остаётся. Снять её можно отдельно в меню блокировки.'
+        else:result='❌ Minecraft не применил команду: '+(item.error or 'неизвестная ошибка')[:200]
+        c.execute('UPDATE management SET status=?,result=?,finished=? WHERE id=?',(item.status,item.model_dump_json(),int(time.time()),item.command_id))
+        notify(c,ADMIN_ID,result[:3900],kb([('📍 Управление чанком',f'ch:{id}:{idx}')],[('⚙ Меню','admin')]))
+    return {'status':'ok'}
 
 if __name__=='__main__':
     uvicorn.run(app,host='0.0.0.0',port=int(os.environ.get('PORT','8000')))
